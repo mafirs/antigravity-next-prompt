@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import childProcess, { spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
+import {EventEmitter} from 'node:events';
 
 const sentence = '把这两种方案的成本列一下';
 const promptData = prompt => JSON.parse(prompt.slice(prompt.lastIndexOf('\n')+1));
@@ -1392,6 +1393,92 @@ test('诊断保留最近 20 条、权限 0600，拒绝正文及未知元数据',
   assert.deepEqual(predictionRows.map(({stage,reason})=>[stage,reason]),predictionStages);
   assert.ok(!JSON.stringify(predictionRows).includes('secret'));
 `));
+
+test('正常沉默、跳过和日常交互均不发通知',async()=>{
+  const {errorNotifier}=await moduleFor('config');
+  const sent=[],notifier=errorNotifier({send:(...args)=>sent.push(args)});
+  const events=[['acp_none'],['acp_filtered'],['hook_dropped','not_idle'],['hook_dropped','socket'],
+    ['acp_err','cancelled'],['predict_skip','stale'],['predict_skip','control_command'],['predict_skip','empty'],
+    ['stop_queued','background_chat'],['pair_skip','background_expired'],['pair_skip','expired'],
+    ['hidden','not_visible'],['shown'],['paired'],['error','prediction'],['error','isolation']];
+  for(const [stage,reason] of [...events,...events])notifier.observe(stage,{reason});
+  assert.deepEqual(sent,[]);
+});
+
+test('模型两次失败才通知，正常响应清零，冷却后可再次通知',async()=>{
+  const {errorNotifier}=await moduleFor('config');
+  let time=0;
+  const sent=[],notifier=errorNotifier({now:()=>time,send:(...args)=>sent.push(args)});
+  const timeout=()=>notifier.observe('acp_err',{reason:'timeout'});
+  timeout();assert.equal(sent.length,0);
+  for(const stage of ['acp_ok','acp_none','acp_filtered']){
+    notifier.observe(stage);timeout();assert.equal(sent.length,0);
+  }
+  timeout();assert.deepEqual(sent,[['下一步建议异常','预测模型连续请求失败，请查看 last-status.json。']]);
+  time=599999;
+  timeout();timeout();assert.equal(sent.length,1);
+  time=600000;
+  timeout();assert.equal(sent.length,1);
+  timeout();assert.equal(sent.length,2);
+});
+
+test('只有指定的 ACP 请求失败计入两次通知阈值',async()=>{
+  const {errorNotifier}=await moduleFor('config');
+  for(const reason of ['timeout','rate_limit','unavailable','protocol','offline','empty']){
+    const sent=[],notifier=errorNotifier({send:(...args)=>sent.push(args)});
+    notifier.observe('acp_err',{reason});
+    notifier.observe('predict_skip',{reason});
+    notifier.observe('acp_err',{reason:'cancelled'});
+    assert.equal(sent.length,0,reason);
+    notifier.observe('acp_err',{reason:'timeout'});
+    assert.equal(sent.length,1,reason);
+  }
+});
+
+test('结构异常立即通知，各类别独立冷却且通知只含固定文案',async()=>{
+  const {errorNotifier}=await moduleFor('config');
+  let time=0;
+  const sent=[],notifier=errorNotifier({now:()=>time,send:(...args)=>sent.push(args)});
+  const observe=(stage,reason)=>notifier.observe(stage,{reason,id:'private-id',user:'private-input',
+    token:'private-token',ws:'ws://private-path'});
+  observe('error','ineligible');
+  assert.equal(sent.length,1);
+  observe('error','discovery');
+  assert.equal(sent.length,2);
+  observe('acp_err','auth');
+  assert.deepEqual(sent,[
+    ['下一步建议异常','Antigravity 版本或配置变化，下一步建议已暂停，请重新运行安装验证。'],
+    ['下一步建议异常','未连上 Antigravity 调试端口，请用 Start Antigravity.command 启动。'],
+    ['下一步建议异常','预测通道登录或隔离校验异常，请查看 last-status.json。']
+  ]);
+  time=599999;
+  for(const [stage,reason] of [['error','config'],['error','page'],['error','socket'],
+    ['predict_skip','auth'],['predict_skip','isolation'],['acp_err','isolation']])observe(stage,reason);
+  assert.equal(sent.length,3);
+  time=600001;
+  observe('error','config');observe('error','socket');observe('predict_skip','isolation');
+  assert.deepEqual(sent.slice(3),sent.slice(0,3));
+});
+
+test('macOS 通知使用独立参数和无等待的子进程，其他平台跳过',async()=>{
+  const {notifyMacOS}=await moduleFor('config');
+  const calls=[],child=new EventEmitter();
+  let unrefs=0;
+  child.unref=()=>unrefs++;
+  const run=(...args)=>{calls.push(args);return child};
+  const title='--标题 "引号"',message='正文\nend run';
+  notifyMacOS(title,message,{platform:'linux',run});
+  assert.deepEqual(calls,[]);
+  notifyMacOS(title,message,{platform:'darwin',run});
+  assert.deepEqual(calls,[['/usr/bin/osascript',[
+    '-e','on run argv',
+    '-e','display notification (item 2 of argv) with title (item 1 of argv)',
+    '-e','end run','--',title,message
+  ],{stdio:'ignore'}]]);
+  assert.equal(unrefs,1);
+  assert.equal(child.emit('error',Error('spawn failed')),true);
+  assert.doesNotThrow(()=>notifyMacOS(title,message,{platform:'darwin',run(){throw Error('spawn failed')}}));
+});
 
 test('后台排队和配对原因写入诊断，所有阶段只含白名单元数据',t=>isolatedHome(t,`
   import assert from 'node:assert/strict';

@@ -2,7 +2,7 @@ import {createServer,createConnection} from 'node:net';
 import {chmodSync,lstatSync,unlinkSync,writeFileSync,readFileSync,readdirSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {agyExecutable,privateDir,root,prepareGeneration,recordStatus,isolationBinding,readPrivate,publish,settings,command,startStamp,keyNames} from './config.mjs';
+import {agyExecutable,privateDir,root,prepareGeneration,recordStatus,errorNotifier,isolationBinding,readPrivate,publish,settings,command,startStamp,keyNames} from './config.mjs';
 import {targets,attach,verify} from './desktop.mjs';
 import {characters,pairing,stopInbox,history,turnSkip,userDigest} from './turns.mjs';
 import {allowFallback,rest,acpOptions,openACP,allowedTools} from './providers.mjs';
@@ -172,6 +172,7 @@ export async function pollPage(doc,cache,onPaired,{catchUps,ready=()=>true,now=D
 export async function run(){
   process.umask(0o077);privateDir();
   const builds=buildIdentity(), docs=new Map(),pool=new Map(),keys=new Map(),tasks=new Map(),catchUps=new Map();
+  const notifier=errorNotifier();
   let active=true,instance,config,configKey,ls,eligible=false,lastDiscovery=0;
   const stats={requests:0,deltaChars:0,shown:0,usage:null};
   let suggestions=new Map();
@@ -185,6 +186,7 @@ export async function run(){
   function status(stage,fields){
     try{recordStatus(stage,{mode:config?.mode,...fields})}
     catch{console.error('无法写入预测诊断文件')}
+    notifier.observe(stage,fields);
   }
   let inbox=stopInbox(Date.now,status);
   const stop=await endpoint('stop.sock',e=>{
@@ -281,7 +283,10 @@ export async function run(){
     }
     while(active){
       try{
-        const next=readPrivate('instance.json'),cfg=settings(),key=JSON.stringify(cfg);
+        const next=readPrivate('instance.json');
+        let cfg;
+        try{cfg=settings()}catch{throw Error('config')}
+        const key=JSON.stringify(cfg);
         if(instance?.generation!==next.generation||configKey!==key){
           const changed=instance?.generation!==next.generation;
           suggestions=new Map();catchUps.clear();
@@ -318,7 +323,7 @@ export async function run(){
               },id=>changeActiveChat(doc,id,catchUps));
               docs.set(t.id,doc);
             }
-          }
+          }else status('error',{reason:'ineligible'});
         }
         for(const [id,doc] of docs){
           try{
@@ -331,7 +336,7 @@ export async function run(){
           }catch{status('error',{reason:'page'});await detach(id)}
         }
         for(const [k,item] of pool)if(!tasks.has(k)&&(Date.now()-item.time>600000||pool.size>8))discard(k);
-      }catch(e){status('error',{reason:e.message==='isolation'?'isolation':'discovery'});revoke();for(const id of docs.keys())await detach(id)}
+      }catch(e){status('error',{reason:['isolation','config'].includes(e.message)?e.message:'discovery'});revoke();for(const id of docs.keys())await detach(id)}
       inbox.expire();
       await delay(120);
     }

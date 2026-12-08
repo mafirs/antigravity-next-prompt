@@ -99,6 +99,46 @@ export function prepareGeneration(previous,next){
   if(previous!==next.generation&&next.predictionCacheGeneration!==next.generation)clearPredictionLogin();
 }
 
+export function notifyMacOS(title,message,{platform=process.platform,run=spawn}={}){
+  if(platform!=='darwin')return;
+  try{
+    const child=run('/usr/bin/osascript',[
+      '-e','on run argv',
+      '-e','display notification (item 2 of argv) with title (item 1 of argv)',
+      '-e','end run','--',title,message
+    ],{stdio:'ignore'});
+    child.on('error',()=>{});
+    child.unref();
+  }catch{}
+}
+
+const notificationMessages={
+  version:'Antigravity 版本或配置变化，下一步建议已暂停，请重新运行安装验证。',
+  connect:'未连上 Antigravity 调试端口，请用 Start Antigravity.command 启动。',
+  auth:'预测通道登录或隔离校验异常，请查看 last-status.json。',
+  model:'预测模型连续请求失败，请查看 last-status.json。'
+};
+export function errorNotifier({now=Date.now,send=notifyMacOS,cooldownMs=10*60*1000}={}){
+  const lastSent=new Map();
+  let acpStreak=0;
+  return {observe(stage,{reason}={}){
+    if(['acp_ok','acp_none','acp_filtered'].includes(stage))acpStreak=0;
+    let category;
+    if(stage==='error'&&['ineligible','config'].includes(reason))category='version';
+    else if(stage==='error'&&['page','discovery','socket'].includes(reason))category='connect';
+    else if((stage==='acp_err'||stage==='predict_skip')&&['auth','isolation'].includes(reason))category='auth';
+    else if(stage==='acp_err'&&['timeout','rate_limit','unavailable','protocol','offline','empty'].includes(reason)){
+      if(++acpStreak<2)return;
+      acpStreak=0;
+      category='model';
+    }else return;
+    const time=now(),previous=lastSent.get(category);
+    if(previous!==undefined&&time-previous<cooldownMs)return;
+    lastSent.set(category,time);
+    send('下一步建议异常',notificationMessages[category]);
+  }};
+}
+
 const stages=new Set(['hook_received','hook_dropped','stop_queued','paired','pair_skip','predict_skip','acp_start','acp_ok','acp_none','acp_filtered','acp_err','offered','shown','hidden','error']);
 const reasons=new Set(['invalid','not_idle','no_page','no_busy','started_after_stop','user_mismatch','already_consumed','expired','background_chat','background_expired','background_evicted','catch_up','stale','busy','isolation','empty','control_command','none','filtered','timeout','rate_limit','unavailable','auth','protocol','offline','cancelled','config','context','page','discovery','prediction','ineligible','socket','not_visible','other']);
 function safeEvent(stage,fields,time){
