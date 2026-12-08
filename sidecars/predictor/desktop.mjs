@@ -312,7 +312,7 @@ export function installPage(makeComposer,makeIds,origin,options,makeDOM,visibili
       const pairKey=ids(s.id,bubble,body,steps,user+'\0'+assistant);
       lineage.push(epoch+'/'+pairKey);
       pairs.push({key,user,assistant});
-      if(pairs.length>6)pairs.shift();
+      if(pairs.length>20)pairs.shift();
     }
     if(!pairs.length||pairs.at(-1).key!==s.key)return incomplete;
     const stepAt=i=>{const value=s.turns.at(i)?.steps?.at(-1);return /^\d+$/.test(value)?Number(value):null};

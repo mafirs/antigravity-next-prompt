@@ -25,9 +25,9 @@ A macOS plugin that suggests your next message in the Antigravity Desktop compos
 
 Suggestions follow the language, tone and length of your recent messages. Short requests get a short sentence. Paragraph-style messages can get two to four sentences. The draft text is a single line with no newline characters, up to 200 characters in Chinese or 45 words in English. Longer text may be clipped in the preview.
 
-By default, the official CLI runs `gemini-4-hydrogen-low` in an isolated ACP session. A new session takes up to six recent turns, and a reused ACP session sends only new turns. The plain-text context budget is 10,000 characters, including instructions and JSON formatting. REST requests count the serialized JSON body against the same budget. Long messages can be shortened to their opening and ending, and images stay out of the prediction.
+By default, the official CLI runs `gemini-4-hydrogen-low` in an isolated ACP session. A new ACP session or REST request takes up to 20 recent turns, and a reused ACP session sends only new turns. The context budget is 30,000 Unicode characters, including instructions and JSON formatting. REST counts the entire serialized JSON body against the same budget. Long messages can be shortened to their opening and ending, and images stay out of the prediction.
 
-The predictor sends the selected conversation text through the signed-in CLI and keeps its own workspace and conversation storage. Predictions add no messages to your main chat and no conversations to the Desktop sidebar. When switching between two of your own Pro accounts, quit and reopen via the launcher after switching. Each launch clears the predictor’s cached login so the CLI can use the current sign-in.
+With ACP, the predictor sends the selected conversation text through the signed-in CLI and keeps its own workspace and conversation storage. Predictions add no messages to your main chat and no conversations to the Desktop sidebar. When switching between two of your own Pro accounts, quit and reopen via the launcher after switching. Each launch clears the predictor’s cached login so the CLI can use the current sign-in.
 
 ## Manual API alternatives
 
@@ -43,6 +43,8 @@ Settings live in `~/Library/Caches/antigravity-next-prompt/settings.json` (mode 
   "proof": { "openai": true }
 }
 ```
+
+For `gpt-6-luna`, you can set `openai.reasoningEffort` to `none`, `low`, `medium`, `high`, or `xhigh`. Omit it for models or compatible APIs that do not support this option.
 
 **Gemini REST**
 
@@ -64,7 +66,7 @@ With Desktop running from the launcher, use the matching command below in the re
 /bin/bash -c 'read -rsp "Gemini key: " NEXT_PROMPT_GEMINI_KEY && echo && export NEXT_PROMPT_GEMINI_KEY && exec "./Start Antigravity.command" --provide-keys'
 ```
 
-The selected API receives the conversation text used for prediction and may charge for requests. Set `primary` back to `acp` to return to the CLI. An ACP failure under the default manual policy sends nothing to a fallback provider.
+The selected API receives the conversation text used for prediction and may charge for requests. An OpenAI or Gemini primary never falls back to ACP. When the instance is ineligible, the API key or provider verification is missing, or the API request fails, no suggestion is shown. Request failures are recorded in `last-status.json`. Set `primary` back to `acp` to return to the CLI. An ACP failure under the default manual policy sends nothing to a fallback provider.
 
 ## Updates, diagnostics and rollback
 

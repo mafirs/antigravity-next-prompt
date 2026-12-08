@@ -407,11 +407,93 @@ test('T8 两家真实 HTTP 接收器仅收到选定的文字字段和专用假 K
     assert.equal(captured[1].headers['x-goog-api-key'],'gemini');
   }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve))}
 });
-test('T8b ACP-only 实例强制手动和自动配置使用 ACP',async()=>{
+test('T8b 实例未获外部权限时保留主通道并禁用自动回退',async()=>{
   const {effectiveConfig}=await moduleFor('main');
   for(const primary of ['openai','gemini','acp']){
     const c=effectiveConfig({primary,fallbackProvider:'openai',fallbackMode:'auto'},{eligible:false});
-    assert.equal(c.primary,'acp');assert.equal(c.fallbackProvider,null);assert.equal(c.fallbackMode,'manual');
+    assert.equal(c.primary,primary);assert.equal(c.fallbackProvider,null);assert.equal(c.fallbackMode,'manual');
+  }
+});
+test('钥匙串仅在 macOS 查询专用账号，缺失或空白时返回 null',async t=>{
+  const {keyNames,readKeychainKey}=await moduleFor('config');
+  const [account]=keyNames;
+  const run=t.mock.fn(()=>({status:0,stdout:' fixture-key\n'}));
+  assert.equal(readKeychainKey(account,{platform:'darwin',run}),'fixture-key');
+  assert.deepEqual(run.mock.calls[0].arguments,[
+    '/usr/bin/security',['find-generic-password','-s','antigravity-next-prompt','-a',account,'-w'],
+    {encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:1800}
+  ]);
+  assert.equal(readKeychainKey(account,{platform:'linux',run}),null);
+  assert.equal(readKeychainKey('OTHER_KEY',{platform:'darwin',run}),null);
+  assert.equal(run.mock.callCount(),1);
+  for(const result of [{status:44,stdout:''},{status:0,stdout:' \n'},{status:null,stdout:null}])
+    assert.equal(readKeychainKey(account,{platform:'darwin',run:()=>result}),null);
+});
+test('外部 API 缺内存 Key 时查钥匙串，缓存命中或缺失，手工交接优先',async t=>{
+  const {apiKey}=await moduleFor('main'),{keyNames}=await moduleFor('config');
+  const [openai,gemini]=keyNames,keys=new Map(),misses=new Set();
+  const readKey=t.mock.fn(name=>name===openai?'keychain-key':null);
+  assert.equal(apiKey(openai,keys,misses,readKey),'keychain-key');
+  assert.equal(keys.get(openai),'keychain-key');
+  assert.equal(apiKey(openai,keys,misses,readKey),'keychain-key');
+  assert.equal(apiKey(gemini,keys,misses,readKey),null);
+  assert.equal(apiKey(gemini,keys,misses,readKey),null);
+  assert.deepEqual([...keys.keys()],[openai]);
+  keys.set(openai,'manual-openai');
+  keys.set(gemini,'manual-gemini');
+  assert.equal(apiKey(openai,keys,misses,readKey),'manual-openai');
+  assert.equal(apiKey(gemini,keys,misses,readKey),'manual-gemini');
+  assert.deepEqual(readKey.mock.calls.map(call=>call.arguments),[[openai],[gemini]]);
+});
+test('外部主通道仅在具备 Key 和验证时使用 REST，跳过或失败均不调用 ACP',async()=>{
+  const {apiKey,effectiveConfig,predictLive}=await moduleFor('main'),{rest}=await moduleFor('providers');
+  const {keyNames}=await moduleFor('config');
+  const signal=new AbortController().signal;
+  for(const provider of ['openai','gemini']){
+    const keyName=keyNames[provider==='openai'?0:1];
+    for(const scenario of ['ineligible','missing-key','missing-proof','auth','unavailable','offline','success']){
+      const eligible=scenario!=='ineligible';
+      const proof=scenario==='missing-proof'?{}:{[provider]:true};
+      const keys=new Map(scenario==='missing-key'?[]:[[keyName,'fixture-key']]);
+      const config=effectiveConfig({primary:provider,proof,fallbackMode:'auto',fallbackProvider:'acp'},{eligible});
+      let acpCalls=0,restCalls=0,keychainCalls=0;
+      const events=[];
+      const result=await predictLive(config.primary,{eligible,proof:config.proof,signal,cancelSignal:signal,
+        event:(...args)=>events.push(args),
+        acp:()=>{acpCalls++},
+        api:(selected,name)=>{
+          assert.equal(selected,provider);
+          assert.equal(name,keyName);
+          const key=apiKey(name,keys,new Set(),()=>{keychainCalls++;return null});
+          if(!key)return null;
+          restCalls++;
+          return rest({provider:selected,base:'https://example.test',model:'gpt-6-luna',key,
+            reasoningEffort:provider==='openai'?'low':undefined,pairs:[{user:'问题',assistant:'答复'}],
+            fetcher:async(_,options)=>{
+              if(provider==='openai')assert.equal(JSON.parse(options.body).reasoning_effort,'low');
+              if(scenario==='auth')return new Response(null,{status:401});
+              if(scenario==='unavailable')return new Response(null,{status:503});
+              if(scenario==='offline')throw Error('fixture network failure');
+              return Response.json(provider==='openai'?{choices:[{finish_reason:'stop',message:{content:'下一句'}}]}:
+                {candidates:[{finishReason:'STOP',content:{parts:[{text:'下一句'}]}}]});
+            }});
+        }});
+      assert.equal(acpCalls,0,scenario);
+      assert.equal(keychainCalls,scenario==='missing-key'?1:0,scenario);
+      if(scenario==='success'){
+        assert.equal(restCalls,1);
+        assert.deepEqual(result,{kind:'suggestion',text:'下一句'});
+        assert.deepEqual(events,[['rest_ok',undefined,provider]]);
+      }else if(['auth','unavailable','offline'].includes(scenario)){
+        assert.equal(restCalls,1);
+        assert.equal(result,undefined);
+        assert.deepEqual(events,[['rest_err',scenario,provider]]);
+      }else{
+        assert.equal(restCalls,0);
+        assert.equal(result,null);
+        assert.deepEqual(events,[]);
+      }
+    }
   }
 });
 test('T1/T4/T5/T6 已安装页面处理器在单轮接受、同文重发和第二轮之间切换',async t=>{
@@ -637,17 +719,17 @@ test('T1/T4/T5/T6 已安装页面处理器在单轮接受、同文重发和第�
     const original=turn('相同问题','相同答复'),resent=turn('相同问题','相同答复');
     let doc=attach();
     try{
-      const earlier=['下一轮','再下一轮','第四轮','第五轮','第六轮'];
+      const earlier=Array.from({length:19},(_,i)=>'第 '+(i+2)+' 轮');
       turns=[turn('第一次的目标','已知'),...earlier.map(user=>turn(user,'已答')),original];
       view.dataset.cascadeId='A';running=false;ed.textContent='';focused=true;
       const first=doc.page.poll();
       assert.equal(first.firstUser,'第一次的目标');
-      assert.equal(first.pairs.length,6);
+      assert.equal(first.pairs.length,20);
       assert.deepEqual(Array.from(first.pairs,p=>p.user),[...earlier,'相同问题']);
       rememberSuggestion(cache,first,sentence);
       await poll();
       assert.equal(shownSince(start),1);
-      turns[6]=resent;running=true;await poll();
+      turns[20]=resent;running=true;await poll();
       const stop={id:'A',user:userDigest('相同问题'),time:++now};
       doc.pair.stop(stop);running=false;await poll();
       assert.equal(requests.length,1);
@@ -656,7 +738,7 @@ test('T1/T4/T5/T6 已安装页面处理器在单轮接受、同文重发和第�
       assert.equal(shownSince(start),1);
       assert.equal(overlay.isConnected,false);
 
-      turns[6]=original;await poll();
+      turns[20]=original;await poll();
       assert.equal(shownSince(start),2);
       keys.keydown({target:ed,key:'Escape'});
       doc.page.close();
@@ -866,26 +948,26 @@ test('T1/T4/T5/T6 已安装页面处理器在单轮接受、同文重发和第�
     }finally{page.close()}
   });
 });
-test('第七轮起以完整已证实前缀检查最近六对，早期编辑和虚拟卸载均重建',async()=>{
+test('第 21 轮起以完整已证实前缀检查最近 20 对，早期编辑和虚拟卸载均重建',async()=>{
   const {history}=await moduleFor('turns'),h=history(),pairs=[];
-  for(let i=0;i<9;i++){
+  for(let i=0;i<23;i++){
     pairs.push({key:'turn'+i,user:'U'+i,assistant:'A'+i});
-    const req=h.prepare('A',pairs.slice(-6),pairs.map(p=>p.key));
+    const req=h.prepare('A',pairs.slice(-20),pairs.map(p=>p.key));
     assert.equal(req.reset,i===0);
     assert.deepEqual(promptData(req.prompt),[{user:'U'+i,assistant:'A'+i}]);req.commit();
   }
   const keys=pairs.map(p=>p.key); keys[0]='edited';
-  assert.equal(h.prepare('A',pairs.slice(-6),keys).reset,true);
-  assert.equal(h.prepare('A',pairs.slice(-6),keys.slice(1)).reset,true);
+  assert.equal(h.prepare('A',pairs.slice(-20),keys).reset,true);
+  assert.equal(h.prepare('A',pairs.slice(-20),keys.slice(1)).reset,true);
 });
 
-test('预算内最近六轮原样保留，最早目标只在缺失时补入',async()=>{
+test('预算内最近 20 轮原样保留，最早目标只在缺失时补入',async()=>{
   const {characters,history,instruction,promptBudget}=await moduleFor('turns');
-  const pairs=[1,2,3,4,5,6].map(i=>({user:'原话'+i,assistant:('答复'+i+' "引号" 😀\n').repeat(54)}));
+  const pairs=Array.from({length:20},(_,i)=>({user:'原话'+(i+1),assistant:('答复'+(i+1)+' "引号" 😀\n').repeat(54)}));
   const original='最早的目标是保留灰度验证。'+'🧪'.repeat(180);
   const excerpt=Array.from(original).slice(0,160).join('');
-  assert.equal(promptBudget,10000);
-  for(const count of [2,3,6]){
+  assert.equal(promptBudget,30000);
+  for(const count of [2,3,6,20]){
     const turns=pairs.slice(0,count);
     const prompt=history().prepare('A',turns,undefined,characters,original).prompt;
     assert.ok(characters(prompt)<=promptBudget);
@@ -895,24 +977,24 @@ test('预算内最近六轮原样保留，最早目标只在缺失时补入',asy
   const {prompt}=history().prepare('A',pairs,undefined,characters,pairs[0].user);
   assert.doesNotMatch(prompt,/最早可见的用户目标/);
   assert.deepEqual(promptData(prompt),pairs);
-  const seven=[...pairs,{user:'原话7',assistant:'答复7'}];
-  const latest=history().prepare('A',seven,undefined,characters,pairs[0].user).prompt;
+  const twentyOne=[...pairs,{user:'原话21',assistant:'答复21'}];
+  const latest=history().prepare('A',twentyOne,undefined,characters,pairs[0].user).prompt;
   assert.ok(characters(latest)<=promptBudget);
   assert.ok(latest.startsWith(instruction+'\n最早可见的用户目标：'+JSON.stringify(pairs[0].user)+'\n'));
-  assert.deepEqual(promptData(latest),seven.slice(1));
-  const older={...pairs[0],assistant:'老回复'.repeat(3500)};
+  assert.deepEqual(promptData(latest),twentyOne.slice(1));
+  const older={...pairs[0],assistant:'老回复'.repeat(10500)};
   const trimmed=history().prepare('A',[older,...pairs.slice(1)]).prompt;
   assert.ok(trimmed.includes(older.user));
   assert.deepEqual(promptData(trimmed),pairs.slice(1));
 });
 
-test('4,001 字表格完整保留，超万字时截掉最新轮中间并保留首尾',async()=>{
+test('4,001 字表格完整保留，35,000 字以上单轮截掉中间并保留首尾',async()=>{
   const {characters,history,promptBudget}=await moduleFor('turns');
   const opening='结论：预发布检查已通过。\n';
   const ending='\n下一步选 A 灰度，或 B 上生产？';
   const user='帮我核对发布检查，优先灰度。😀';
   const older={user:'发布前保留审计日志。',assistant:'老回复'.repeat(1000)};
-  for(const length of [4001,10001,12001]){
+  for(const length of [4001,35001,37001]){
     const row=Array.from('| "Check" | Passed 🧪 |\n');
     const middle=Array.from({length:length-characters(opening+ending)},(_,i)=>row[i%row.length]).join('');
     const assistant=opening+middle+ending;
@@ -936,7 +1018,7 @@ test('4,001 字表格完整保留，超万字时截掉最新轮中间并保留�
 test('用户和助手都超长时保留双方首尾，Unicode 按字符计入预算',async()=>{
   const {characters,history,promptBudget}=await moduleFor('turns');
   const opening='结论：已找到原因。', ending='建议先验证灰度。';
-  const user='帮我核对发布。'+'😀'.repeat(12000)+'最后保留自动验证。';
+  const user='帮我核对发布。'+'😀'.repeat(32000)+'最后保留自动验证。';
   const {prompt}=history().prepare('A',[{user,assistant:opening+'\u0001'.repeat(5000)+ending}]);
   assert.ok(characters(prompt)<=promptBudget);
   const [turn]=promptData(prompt);
@@ -986,6 +1068,7 @@ test('B 版后置过滤允许单行一至四句，拦截套话和超长输出',a
   assert.equal(englishAtLimit.split(' ').length,45);
   assert.equal(chineseThree.length,180);assert.equal(chineseFour.length,200);
   for(const [raw,text=raw] of [['修'],['好'],['选A'],['验证结果呢？'],['我选 A'],['让我看看差异'],['让我来看看差异'],['我会不会误触发？'],
+    ['\n验证结果呢？\n','验证结果呢？'],['\r\n验证结果呢？\r\n','验证结果呢？'],
     ['建议：“验证结果呢？”','验证结果呢？'],['<suggestion>选A</suggestion>','选A'],
     ['[reply]「先跑回归」','先跑回归'],['3.14 这个值怎么来的？'],['Please check the two results first.'],
     ['好。继续'],['先跑回归。再上线'],['回归通过吗？耗时呢？'],[english],[englishTwo+'.'],[englishAtLimit+'.'],
@@ -993,9 +1076,9 @@ test('B 版后置过滤允许单行一至四句，拦截套话和超长输出',a
     ['查'.repeat(59)+'😀'],['查'.repeat(60)+'😀'],['查'.repeat(119)+'😀'],['A'.repeat(60)+'查'.repeat(60)],
     ['查'.repeat(199)+'😀'],['A'.repeat(100)+'查'.repeat(100)]])
     assert.deepEqual(classifySuggestion(raw),{kind:'suggestion',text});
-  for(const raw of ['', ' ', 'NONE。','没有合适建议','完成','谢谢','好的，谢谢','看起来不错','looks good','looks good to me','thanks',
+  for(const raw of [null,42,'', ' ', 'NONE。','没有合适建议','完成','谢谢','好的，谢谢','看起来不错','looks good','looks good to me','thanks',
     '让我来帮你','我来为你验证','我会验证','我将验证','接下来我将出报告','先跑回归。再上线。查看日志。记录耗时。核对结果。',
-    '回归通过吗？耗时呢？有报错吗？结果一致吗？有日志吗？','- 先跑回归','1.先跑回归','A. 等验证','\x60\x60\x60选 A\x60\x60\x60','修\n好',
+    '回归通过吗？耗时呢？有报错吗？结果一致吗？有日志吗？','- 先跑回归','1.先跑回归','A. 等验证','\x60\x60\x60选 A\x60\x60\x60','修\n好','\r\n修\r\n好\r\n',
     '先跑回归。谢谢','先跑回归。我会帮你验证','先跑回归。 HTTP 503 unavailable',
     '先跑回归。核对日志。记录耗时。谢谢。','先跑回归。核对日志。我会帮你验证。',
     '修\u2028好','查'.repeat(200)+'😀','A'.repeat(100)+'查'.repeat(101),englishAtLimit+' today.',
@@ -1026,7 +1109,7 @@ test('ACP 正常沉默后复用同一会话和增量，取消与协议失败销�
       send({id,result:{stopReason:text==='bad_end'?'max_tokens':'end_turn'}});
     });
   }
-  const first={key:'first',user:'对比两个方案',assistant:'结论：A 更快。'+'😀"\n'.repeat(4100)+'下一步选 A 回归或 B 实测。'};
+  const first={key:'first',user:'对比两个方案',assistant:'结论：A 更快。'+'😀"\n'.repeat(12000)+'下一步选 A 回归或 B 实测。'};
   const second={key:'second',user:'A',assistant:'回归已启动。'};
   for(const [output,expected] of [['NONE','none'],['谢谢','filtered'],['   ','filtered'],['tool','protocol'],
     ['bad_end','protocol'],['bad_frame','protocol'],['no_frame','protocol'],['','protocol'],['overflow','protocol'],['cancel','cancelled']]){
@@ -1068,7 +1151,8 @@ test('ACP 正常沉默后复用同一会话和增量，取消与协议失败销�
 test('REST 两条模型通道使用同一格式与预算，区分有效建议、正常沉默和质量过滤',async()=>{
   const {rest}=await moduleFor('providers');
   const {characters,instruction,promptBudget}=await moduleFor('turns');
-  const pair={user:'/compact 按原计划验证😀',assistant:'结论：可以验证。'+'"😀\n'.repeat(4100)+'选 A 或 B？'};
+  const pair={user:'/compact 按原计划验证😀',assistant:'结论：可以验证。'+'"😀\n'.repeat(12000)+'选 A 或 B？'};
+  assert.ok(characters(pair.assistant)>35000);
   for(const provider of ['openai','gemini']){
     for(const [raw,expected] of [['修',{kind:'suggestion',text:'修'}],['NONE',{kind:'none'}],['看起来不错',{kind:'filtered'}]]){
       const result=await rest({provider,base:'https://example.test',model:'fake',key:'test',pairs:[pair],fetcher:async(_,options)=>{
@@ -1077,7 +1161,11 @@ test('REST 两条模型通道使用同一格式与预算，区分有效建议、
         const system=body.messages?.[0].content??body.systemInstruction.parts[0].text;
         const prompt=body.messages?.[1].content??body.contents[0].parts[0].text;
         assert.equal(system,instruction);
-        assert.equal(provider==='openai'?body.max_tokens:body.generationConfig.maxOutputTokens,224);
+        if(provider==='openai'){
+          assert.equal(body.max_completion_tokens,300);
+          assert.equal(Object.hasOwn(body,'max_tokens'),false);
+          assert.equal(Object.hasOwn(body,'reasoning_effort'),false);
+        }else assert.equal(body.generationConfig.maxOutputTokens,224);
         const data=promptData(prompt);
         assert.equal(data.length,1);
         assert.equal(data[0].user,pair.user);
@@ -1092,10 +1180,10 @@ test('REST 两条模型通道使用同一格式与预算，区分有效建议、
   }
 });
 
-test('REST 接受六轮并在发送前拒绝七轮',async()=>{
+test('REST 接受 20 轮并在发送前拒绝第 21 轮',async()=>{
   const {rest}=await moduleFor('providers');
   const {characters,promptBudget}=await moduleFor('turns');
-  const pairs=[1,2,3,4,5,6].map(i=>({user:'原话'+i,assistant:'答复'+i}));
+  const pairs=Array.from({length:20},(_,i)=>({user:'原话'+(i+1),assistant:'答复'+(i+1)}));
   for(const provider of ['openai','gemini']){
     const request={provider,base:'https://example.test',model:'fake',key:'test'};
     const result=await rest({...request,pairs,fetcher:async(_,options)=>{
@@ -1107,8 +1195,31 @@ test('REST 接受六轮并在发送前拒绝七轮',async()=>{
         {candidates:[{finishReason:'STOP',content:{parts:[{text:'NONE'}]}}]});
     }});
     assert.deepEqual(result,{kind:'none'});
-    await assert.rejects(rest({...request,pairs:[...pairs,{user:'原话7',assistant:'答复7'}],
-      fetcher:async()=>assert.fail('七轮对话不能发出请求')}),{message:'context'});
+    await assert.rejects(rest({...request,pairs:[...pairs,{user:'原话21',assistant:'答复21'}],
+      fetcher:async()=>assert.fail('21 轮对话不能发出请求')}),{message:'context'});
+  }
+});
+
+test('OpenAI REST 按思考深度设置输出上限，只发送显式配置的合法档位',async()=>{
+  const {rest}=await moduleFor('providers');
+  const request={provider:'openai',base:'https://api.openai.com/v1',model:'gpt-6-luna',
+    key:'fixture-key',pairs:[{user:'问题',assistant:'答复'}]};
+  for(const [reasoningEffort,limit] of [[undefined,300],['none',300],['low',1024],['medium',1024],['high',1024],['xhigh',1024]]){
+    const result=await rest({...request,reasoningEffort,fetcher:async(url,{body:raw})=>{
+      assert.equal(url.pathname,'/v1/chat/completions');
+      const body=JSON.parse(raw);
+      assert.equal(body.model,'gpt-6-luna');
+      assert.equal(body.max_completion_tokens,limit);
+      assert.equal(Object.hasOwn(body,'max_tokens'),false);
+      assert.equal(Object.hasOwn(body,'reasoning_effort'),reasoningEffort!==undefined);
+      assert.equal(body.reasoning_effort,reasoningEffort);
+      return Response.json({choices:[{finish_reason:'stop',message:{content:'\r\n先跑回归\r\n'}}]});
+    }});
+    assert.deepEqual(result,{kind:'suggestion',text:'先跑回归'});
+  }
+  for(const reasoningEffort of ['minimal','',null,42]){
+    await assert.rejects(rest({...request,reasoningEffort,
+      fetcher:async()=>assert.fail('非法思考深度不能发出请求')}),{message:'config'});
   }
 });
 
@@ -1389,6 +1500,20 @@ function isolatedHome(t,program){
   assert.equal(run.status,0,run.stderr);
 }
 
+test('settings 保留 OpenAI 合法思考深度，忽略非法值和缺省值',t=>isolatedHome(t,`
+  import assert from 'node:assert/strict';
+  import {privateDir,publish,settings} from './sidecars/predictor/config.mjs';
+  privateDir();
+  for(const reasoningEffort of [undefined,'none','low','medium','high','xhigh','minimal','',null,42]){
+    publish('settings.json',{primary:'openai',openai:{base:'https://api.openai.com/v1',model:'gpt-6-luna',reasoningEffort}});
+    const config=settings();
+    assert.equal(config.primary,'openai');
+    assert.equal(config.openai.base,'https://api.openai.com/v1');
+    assert.equal(config.openai.model,'gpt-6-luna');
+    assert.equal(config.openai.reasoningEffort,['none','low','medium','high','xhigh'].includes(reasoningEffort)?reasoningEffort:undefined);
+  }
+`));
+
 test('冷启动和代次变化只清理一次私有凭据，拒绝文件和父目录链接',t=>isolatedHome(t,`
   import fs from 'node:fs';import assert from 'node:assert/strict';import {join} from 'node:path';
   import {root,privateDir,clearPredictionLogin,prepareGeneration} from './sidecars/predictor/config.mjs';
@@ -1426,6 +1551,10 @@ test('诊断保留最近 20 条、权限 0600，拒绝正文及未知元数据',
   const predictionRows=JSON.parse(fs.readFileSync(path,'utf8')).slice(-predictionStages.length);
   assert.deepEqual(predictionRows.map(({stage,reason})=>[stage,reason]),predictionStages);
   assert.ok(!JSON.stringify(predictionRows).includes('secret'));
+  recordStatus('rest_err',{id,provider:'openai',reason:'auth',key:secret});
+  const restError=JSON.parse(fs.readFileSync(path,'utf8')).at(-1);
+  assert.deepEqual([restError.stage,restError.provider,restError.reason],['rest_err','openai','auth']);
+  assert.ok(!JSON.stringify(restError).includes('secret'));
 `));
 
 test('正常沉默、跳过和日常交互均不发通知',async()=>{
@@ -1467,6 +1596,22 @@ test('只有指定的 ACP 请求失败计入两次通知阈值',async()=>{
     notifier.observe('acp_err',{reason:'timeout'});
     assert.equal(sent.length,1,reason);
   }
+});
+
+test('REST 鉴权失败立即通知，各通道的连续失败分别计数且正常响应清零',async()=>{
+  const {errorNotifier}=await moduleFor('config');
+  const sent=[],notifier=errorNotifier({send:(_title,message)=>sent.push(message)});
+  const fail=(provider,reason='unavailable')=>notifier.observe('rest_err',{provider,reason});
+  fail('openai','auth');
+  assert.deepEqual(sent,['预测通道登录或隔离校验异常，请查看 last-status.json。']);
+  fail('openai','auth');
+  fail('openai');
+  fail('gemini');
+  notifier.observe('rest_ok',{provider:'openai'});
+  fail('openai');
+  assert.equal(sent.length,1);
+  fail('openai');
+  assert.deepEqual(sent.slice(1),['预测模型连续请求失败，请查看 last-status.json。']);
 });
 
 test('结构异常立即通知，各类别独立冷却且通知只含固定文案',async()=>{

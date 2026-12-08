@@ -7,6 +7,15 @@ import {pathToFileURL} from 'node:url';
 export const root=join(homedir(),'Library/Caches/antigravity-next-prompt');
 export const app='/Applications/Antigravity.app/Contents/MacOS/Antigravity';
 export const keyNames=['NEXT_PROMPT_OPENAI_KEY','NEXT_PROMPT_GEMINI_KEY'];
+export const openaiReasoningEfforts=['none','low','medium','high','xhigh'];
+export function readKeychainKey(account,{platform=process.platform,run=spawnSync}={}){
+  if(platform!=='darwin'||!keyNames.includes(account))return null;
+  try{
+    const result=run('/usr/bin/security',['find-generic-password','-s','antigravity-next-prompt','-a',account,'-w'],
+      {encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:1800});
+    return result.status===0?result.stdout?.trim()||null:null;
+  }catch{return null}
+}
 export function privateDir(path=root) {
   mkdirSync(path,{mode:0o700,recursive:true});
   const st=lstatSync(path);
@@ -119,17 +128,19 @@ const notificationMessages={
   model:'预测模型连续请求失败，请查看 last-status.json。'
 };
 export function errorNotifier({now=Date.now,send=notifyMacOS,cooldownMs=10*60*1000}={}){
-  const lastSent=new Map();
-  let acpStreak=0;
-  return {observe(stage,{reason}={}){
-    if(['acp_ok','acp_none','acp_filtered'].includes(stage))acpStreak=0;
+  const lastSent=new Map(),failureStreak=new Map();
+  return {observe(stage,{reason,provider='acp'}={}){
+    if(['acp_ok','acp_none','acp_filtered','rest_ok'].includes(stage))failureStreak.delete(provider);
+    const requestFailed=stage==='acp_err'||stage==='rest_err';
     let category;
     if(stage==='error'&&['ineligible','config'].includes(reason))category='version';
     else if(stage==='error'&&['page','discovery','socket'].includes(reason))category='connect';
-    else if((stage==='acp_err'||stage==='predict_skip')&&['auth','isolation'].includes(reason))category='auth';
-    else if(stage==='acp_err'&&['timeout','rate_limit','unavailable','protocol','offline','empty'].includes(reason)){
-      if(++acpStreak<2)return;
-      acpStreak=0;
+    else if((requestFailed||stage==='predict_skip')&&['auth','isolation'].includes(reason))category='auth';
+    else if(stage==='rest_err'&&reason==='config')category='version';
+    else if(requestFailed&&['timeout','rate_limit','unavailable','protocol','offline','empty'].includes(reason)){
+      const streak=(failureStreak.get(provider)??0)+1;
+      if(streak<2){failureStreak.set(provider,streak);return}
+      failureStreak.delete(provider);
       category='model';
     }else return;
     const time=now(),previous=lastSent.get(category);
@@ -139,7 +150,7 @@ export function errorNotifier({now=Date.now,send=notifyMacOS,cooldownMs=10*60*10
   }};
 }
 
-const stages=new Set(['hook_received','hook_dropped','stop_queued','paired','pair_skip','predict_skip','acp_start','acp_ok','acp_none','acp_filtered','acp_err','offered','shown','hidden','error']);
+const stages=new Set(['hook_received','hook_dropped','stop_queued','paired','pair_skip','predict_skip','acp_start','acp_ok','acp_none','acp_filtered','acp_err','rest_ok','rest_err','offered','shown','hidden','error']);
 const reasons=new Set(['invalid','not_idle','no_page','no_busy','started_after_stop','user_mismatch','already_consumed','expired','background_chat','background_expired','background_evicted','catch_up','stale','busy','isolation','empty','control_command','none','filtered','timeout','rate_limit','unavailable','auth','protocol','offline','cancelled','config','context','page','discovery','prediction','ineligible','socket','not_visible','other']);
 function safeEvent(stage,fields,time){
   const row={time,stage};
@@ -227,11 +238,12 @@ export function isolationBinding(runner=join(root,'runner'),requireDefaults=fals
 export function settings(){
   let s;
   try{s=readPrivate('settings.json')}catch(e){if(e.code!=='ENOENT')throw e;s={}}
-  const env=process.env;
+  const env=process.env,reasoningEffort=s.openai?.reasoningEffort;
   return {mode:s.mode||'fixed',testConversation:s.testConversation,proof:s.proof||{},agent:s.agent,acpModel:s.acpModel??'gemini-4-hydrogen-low',
     primary:s.primary??env.NEXT_PROMPT_PRIMARY??'acp',fallbackMode:s.fallbackMode??env.NEXT_PROMPT_FALLBACK_MODE??'manual',
     fallbackProvider:s.fallbackProvider??env.NEXT_PROMPT_FALLBACK_PROVIDER??null,
-    openai:{base:s.openai?.base??env.NEXT_PROMPT_OPENAI_BASE_URL,model:s.openai?.model??env.NEXT_PROMPT_OPENAI_MODEL},
+    openai:{base:s.openai?.base??env.NEXT_PROMPT_OPENAI_BASE_URL,model:s.openai?.model??env.NEXT_PROMPT_OPENAI_MODEL,
+      reasoningEffort:openaiReasoningEfforts.includes(reasoningEffort)?reasoningEffort:undefined},
     gemini:{base:'https://generativelanguage.googleapis.com',model:s.gemini?.model??env.NEXT_PROMPT_GEMINI_MODEL}};
 }
 async function launch(){
@@ -245,7 +257,7 @@ async function launch(){
   const report=inspectEnvironment();let policy=coldPolicy(report,false);
   if(policy==='block')throw Error('请从持久环境移除 '+report.filter(x=>keyNames.includes(x)).join(', ')+'，之后使用 --provide-keys 临时交接。');
   if(policy==='exit'){
-    const dialog=spawnSync('/usr/bin/osascript',['-e','button returned of (display dialog "登录 shell 检查超时或未返回结果，本次无法证明宿主登录环境原无既有 Key。选择“本次继续启动”后，本次将关闭备用 Key 交接，只使用免 Key 的 ACP。" buttons {"退出","本次继续启动"} default button "退出" cancel button "退出")'],{encoding:'utf8'});
+    const dialog=spawnSync('/usr/bin/osascript',['-e','button returned of (display dialog "登录 shell 检查超时或未返回结果，本次无法证明宿主登录环境原无既有 Key。选择“本次继续启动”后，本次将关闭外部 API 的 Key 交接。" buttons {"退出","本次继续启动"} default button "退出" cancel button "退出")'],{encoding:'utf8'});
     policy=coldPolicy(report,dialog.status===0&&dialog.stdout.trim()==='本次继续启动');
     if(policy==='exit')return;
   }

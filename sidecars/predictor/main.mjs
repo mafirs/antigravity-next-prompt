@@ -2,7 +2,7 @@ import {createServer,createConnection} from 'node:net';
 import {chmodSync,lstatSync,unlinkSync,writeFileSync,readFileSync,readdirSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {agyExecutable,privateDir,root,prepareGeneration,recordStatus,errorNotifier,isolationBinding,readPrivate,publish,settings,command,startStamp,keyNames} from './config.mjs';
+import {agyExecutable,privateDir,root,prepareGeneration,recordStatus,errorNotifier,isolationBinding,readPrivate,publish,settings,command,startStamp,keyNames,readKeychainKey} from './config.mjs';
 import {targets,attach,verify} from './desktop.mjs';
 import {characters,pairing,stopInbox,history,turnSkip,userDigest} from './turns.mjs';
 import {allowFallback,rest,acpOptions,openACP,allowedTools} from './providers.mjs';
@@ -97,7 +97,31 @@ export function isolationValid(evidence,builds,proof){
     evidence.cli===builds.cli&&evidence.adapter===builds.adapter&&evidence.binding===isolationBinding();
 }
 export function effectiveConfig(config,instance){
-  return instance.eligible?config:{...config,primary:'acp',fallbackMode:'manual',fallbackProvider:null};
+  return instance.eligible?config:{...config,fallbackMode:'manual',fallbackProvider:null};
+}
+export function apiKey(name,keys,keychainMisses,readKey=readKeychainKey){
+  const supplied=keys.get(name);
+  if(supplied)return supplied;
+  if(keychainMisses.has(name))return null;
+  const key=readKey(name);
+  if(key)keys.set(name,key);
+  else keychainMisses.add(name);
+  return key;
+}
+export async function predictLive(provider,{eligible,proof,acp,api,signal,cancelSignal,event}){
+  if(provider==='acp')return acp();
+  if(!eligible||!['openai','gemini'].includes(provider)||proof[provider]!==true)return null;
+  const name=provider==='openai'?keyNames[0]:keyNames[1];
+  try{
+    const result=await api(provider,name);
+    if(result)event('rest_ok',undefined,provider);
+    return result;
+  }catch(e){
+    const failure=e?.message;
+    const reason=cancelSignal.aborted?'cancelled':signal.aborted?'timeout':
+      ['auth','rate_limit','unavailable','protocol','config','context'].includes(failure)?failure:'offline';
+    event('rest_err',reason,provider);
+  }
 }
 export function canAttach(config,builds){
   const proof=config?.proof;
@@ -172,6 +196,7 @@ export async function pollPage(doc,cache,onPaired,{catchUps,ready=()=>true,now=D
 export async function run(){
   process.umask(0o077);privateDir();
   const builds=buildIdentity(), docs=new Map(),pool=new Map(),keys=new Map(),tasks=new Map(),catchUps=new Map();
+  const keychainMisses=new Set();
   const notifier=errorNotifier();
   let active=true,instance,config,configKey,ls,eligible=false,lastDiscovery=0;
   const stats={requests:0,deltaChars:0,shown:0,usage:null};
@@ -181,7 +206,7 @@ export async function run(){
     const doc=docs.get(id);if(!doc)return;docs.delete(id);cancel(doc);
     try{await doc.page.close()}catch{}
   }
-  function revoke(){eligible=false;keys.clear();catchUps.clear();for(const d of docs.values())cancel(d);for(const k of pool.keys())discard(k)}
+  function revoke(){eligible=false;keys.clear();keychainMisses.clear();catchUps.clear();for(const d of docs.values())cancel(d);for(const k of pool.keys())discard(k)}
   const routeFor=id=>JSON.stringify([instance.generation,id,config.acpModel,configKey]);
   function status(stage,fields){
     try{recordStatus(stage,{mode:config?.mode,...fields})}
@@ -224,55 +249,58 @@ export async function run(){
       const pairs=p.pairs;
       const skip=predictionSkip(p,signal);
       if(skip||!pairs.length||!await current()){event('predict_skip',skip??(pairs.length?'stale':'empty'));return}
-      let candidate,providerUsed=c.primary;
-      async function api(provider,canRecover=false){
+      let providerUsed=c.primary;
+      async function api(provider,name,canRecover=false){
         providerUsed=provider;
-        const name=provider==='openai'?keyNames[0]:keyNames[1];
-        if(!eligible||!keys.get(name)||!c.proof[provider]||!await current())return null;
+        if(!await current())return null;
         const discovered=await targets(instance);
         if(!eligible||!discovered.some(t=>t.id===doc.id&&t.ls===ls)){revoke();return null}
-        if(!await current())return null;
-        const request=()=>rest({provider,...c[provider],key:keys.get(name),pairs,firstUser:p.firstUser,signal});
+        if(!await current()||!eligible)return null;
+        const key=apiKey(name,keys,keychainMisses);
+        if(!key)return null;
+        const request=()=>rest({provider,...c[provider],key,pairs,firstUser:p.firstUser,signal});
         return canRecover?recoverWhile(signal,request):request();
       }
-      if(c.mode==='fixed'&&p.id===c.testConversation)candidate={kind:'suggestion',text:'把这两种方案的成本列一下'};
-      else if(c.mode==='live'){
-        if(c.primary==='acp'){
-          const verified=()=>{
-            try{return isolationValid(readPrivate('acp-validation.json'),builds,c.proof)}
-            catch{return false}
+      const live={eligible,proof:c.proof,signal,cancelSignal:ctrl.signal,event};
+      async function acp(){
+        const verified=()=>{
+          try{return isolationValid(readPrivate('acp-validation.json'),builds,c.proof)}
+          catch{return false}
+        };
+        if(!verified()){event('predict_skip','isolation');return}
+        const route=routeFor(p.id);
+        if(tasks.has(route)){event('predict_skip','busy');return}tasks.set(route,ctrl);
+        try{
+          let item=pool.get(route);
+          if(!item){item={history:history(),time:Date.now()};pool.set(route,item)}
+          const req=item.history.prepare(route,pairs,p.lineage,characters,p.firstUser);
+          if(!req.prompt){event('predict_skip','empty');return}
+          event('acp_start');
+          const open=()=>{
+            const runner=prepareRunner();
+            privateDir(join(runner,'gemini/app'));
+            return openACP(acpOptions(runner,{agent:'next-prompt'},c.proof),budget,c.acpModel);
           };
-          if(!verified()){event('predict_skip','isolation');return}
-          const route=routeFor(p.id);
-          if(tasks.has(route)){event('predict_skip','busy');return}tasks.set(route,ctrl);
-          try{
-            let item=pool.get(route);
-            if(!item){item={history:history(),time:Date.now()};pool.set(route,item)}
-            const req=item.history.prepare(route,pairs,p.lineage,characters,p.firstUser);
-            if(!req.prompt){event('predict_skip','empty');return}
-            event('acp_start');
-            const open=()=>{
-              const runner=prepareRunner();
-              privateDir(join(runner,'gemini/app'));
-              return openACP(acpOptions(runner,{agent:'next-prompt'},c.proof),budget,c.acpModel);
-            };
-            candidate=await recoverWhile(budget,()=>predictACP(item,req,{open,signal:budget,current,verified,onRequest(prompt){
-              stats.requests++;stats.deltaChars+=characters(prompt);
-            }}));
-            if(candidate.kind==='skip'){event('predict_skip',candidate.reason);return}
-            event(candidate.kind==='suggestion'?'acp_ok':'acp_'+candidate.kind);
-            if(candidate.kind!=='suggestion')return;
-          }catch(e){
-            discard(route);
-            const reason=ctrl.signal.aborted?'cancelled':limit.aborted?'timeout':e.message;
-            event('acp_err',reason);
-            if(allowFallback({...c,eligible,isolated:c.proof.isolated,valid:!signal.aborted&&verified(),remaining:end-Date.now()},reason))
-              candidate=await api(c.fallbackProvider);
-            else return;
-          }finally{tasks.delete(route)}
-        }else if(['openai','gemini'].includes(c.primary)&&eligible)candidate=await api(c.primary,true);
+          const candidate=await recoverWhile(budget,()=>predictACP(item,req,{open,signal:budget,current,verified,onRequest(prompt){
+            stats.requests++;stats.deltaChars+=characters(prompt);
+          }}));
+          if(candidate.kind==='skip'){event('predict_skip',candidate.reason);return}
+          event(candidate.kind==='suggestion'?'acp_ok':'acp_'+candidate.kind);
+          if(candidate.kind==='suggestion')return candidate;
+        }catch(e){
+          discard(route);
+          const reason=ctrl.signal.aborted?'cancelled':limit.aborted?'timeout':e.message;
+          event('acp_err',reason);
+          if(allowFallback({...c,eligible,isolated:c.proof.isolated,valid:!signal.aborted&&verified(),remaining:end-Date.now()},reason))
+            return await predictLive(c.fallbackProvider,{...live,eligible,api});
+        }finally{tasks.delete(route)}
       }
-      if(!candidate){event('predict_skip','empty');return}
+      let candidate;
+      if(c.mode==='fixed'&&p.id===c.testConversation)candidate={kind:'suggestion',text:'把这两种方案的成本列一下'};
+      else if(c.mode==='live')candidate=await predictLive(c.primary,{...live,acp,api:(provider,name)=>api(provider,name,true)});
+      else candidate=null;
+      if(candidate===undefined)return;
+      if(!candidate){event('predict_skip','empty',providerUsed);return}
       if(candidate.kind!=='suggestion'){event('predict_skip',candidate.kind,providerUsed);return}
       if(p.phase==='final')rememberSuggestion(cache,p,candidate.text);
       if(!await current()){event('predict_skip','stale');return}

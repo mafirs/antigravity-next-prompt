@@ -1,4 +1,4 @@
-import {agyExecutable} from './config.mjs';
+import {agyExecutable,openaiReasoningEfforts} from './config.mjs';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {join,isAbsolute} from 'node:path';
@@ -9,8 +9,9 @@ const sentences=new Intl.Segmenter('zh',{granularity:'sentence'});
 const quotes=new Map([['"','"'],["'","'"],['“','”'],['‘','’'],['「','」'],['『','』']]);
 export function classifySuggestion(raw) {
   const filtered={kind:'filtered'};
-  if (/[\u0000-\u001f\u007f\u0085\u2028\u2029]/u.test(raw)) return filtered;
+  if (typeof raw!=='string') return filtered;
   let text=raw.trim();
+  if (/[\u0000-\u001f\u007f\u0085\u2028\u2029]/u.test(text)) return filtered;
   text=text.replace(/^<(suggestion|prediction|reply|output)>\s*(.*?)\s*<\/\1>$/i,'$2')
     .replace(/^(?:(?:建议|回复|输出|suggestion|prediction|reply|output)\s*[:：]|\[(?:suggestion|prediction|reply|output)\]\s*[:：]?)\s*/i,'');
   const end=quotes.get(text[0]);
@@ -48,20 +49,25 @@ export function allowFallback(c,reason) {
   return c.primary==='acp' && c.eligible && c.isolated && c.valid && c.remaining>0 && c.fallbackMode==='auto' &&
     ['openai','gemini'].includes(c.fallbackProvider) && ['timeout','rate_limit','unavailable'].includes(reason);
 }
-export async function rest({provider,base,model,key,pairs,firstUser,signal,fetcher=fetch}) {
-  if(!key||!model||!['openai','gemini'].includes(provider))throw Error('config');
+export async function rest({provider,base,model,reasoningEffort,key,pairs,firstUser,signal,fetcher=fetch}) {
+  if(!key||!model||!['openai','gemini'].includes(provider)||!URL.canParse(base))throw Error('config');
   const url=new URL(base);
   if(url.username||url.password||url.search||url.hash||!(url.protocol==='https:'||
      (url.protocol==='http:'&&['localhost','127.0.0.1','[::1]'].includes(url.hostname))))throw Error('config');
-  if(!Array.isArray(pairs)||pairs.length>6||(firstUser!=null&&typeof firstUser!=='string'))throw Error('context');
+  if(!Array.isArray(pairs)||pairs.length>20||(firstUser!=null&&typeof firstUser!=='string'))throw Error('context');
   if(pairs.some(p=>typeof p.user!=='string'||typeof p.assistant!=='string'))throw Error('context');
   const headers={'Content-Type':'application/json'};
   let body;
   if(provider==='openai'){
+    if(reasoningEffort!==undefined&&!openaiReasoningEfforts.includes(reasoningEffort))throw Error('config');
     const prefix=url.pathname.replace(/\/+$/,'');
     url.pathname=(prefix.endsWith('/v1')?prefix:prefix+'/v1')+'/chat/completions';
     headers.Authorization='Bearer '+key;
-    body=text=>({model,messages:[{role:'system',content:instruction},{role:'user',content:text}],max_tokens:224});
+    body=text=>({
+      model,messages:[{role:'system',content:instruction},{role:'user',content:text}],
+      max_completion_tokens:reasoningEffort&&reasoningEffort!=='none'?1024:300,
+      reasoning_effort:reasoningEffort
+    });
   }else{
     if(!/^[\w.-]+$/.test(model))throw Error('config');
     url.pathname='/v1beta/models/'+model+':generateContent';
@@ -71,14 +77,26 @@ export async function rest({provider,base,model,key,pairs,firstUser,signal,fetch
   const serialize=prompt=>JSON.stringify(body(prompt.slice(instruction.length+1)));
   const {prompt}=history().prepare(provider,pairs,undefined,text=>characters(serialize(text)),firstUser);
   if(!prompt)throw Error('context');
-  const res=await fetcher(url,{method:'POST',headers,body:serialize(prompt),redirect:'error',signal});
-  if(!res.ok){await res.body?.cancel();throw Error('service')}
+  const payload=serialize(prompt);
+  if(characters(payload)>promptBudget)throw Error('context');
+  const res=await fetcher(url,{method:'POST',headers,body:payload,redirect:'error',signal});
+  if(!res.ok){
+    await res.body?.cancel();
+    if([401,403].includes(res.status))throw Error('auth');
+    if(res.status===429)throw Error('rate_limit');
+    if(res.status>=500)throw Error('unavailable');
+    throw Error('protocol');
+  }
+  if(!res.body)throw Error('protocol');
   const reader=res.body.getReader(),chunks=[]; let size=0;
   while(true){
     const {done,value}=await reader.read(); if(done)break;
-    size+=value.length; if(size>65536){await reader.cancel();throw Error('size')} chunks.push(value);
+    size+=value.length; if(size>65536){await reader.cancel();throw Error('protocol')} chunks.push(value);
   }
-  return resultText(provider,JSON.parse(Buffer.concat(chunks).toString()));
+  let json;
+  try{json=JSON.parse(Buffer.concat(chunks).toString())}catch{throw Error('protocol')}
+  if(!json||typeof json!=='object')throw Error('protocol');
+  return resultText(provider,json);
 }
 
 export function rpc(send) {
