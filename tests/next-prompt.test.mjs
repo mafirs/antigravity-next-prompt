@@ -230,9 +230,21 @@ test('T10 非环回监听或监听 PID 不符时报告具体原因',async t=>{
       assert.throws(()=>verify(instance),{message:'监听地址或进程 PID 不匹配'}));
   }
 });
+test('同次版本匹配允许省略补丁号，拒绝不同次版本及非法格式',async()=>{
+  const {sameMinor}=await moduleFor('config');
+  assert.equal(sameMinor('1.5.25','1.5.26'),true);
+  assert.equal(sameMinor('2.38','2.38.1'),true);
+  assert.equal(sameMinor('1.5.25','1.6.0'),false);
+  assert.equal(sameMinor('2.38.0','2.39.0'),false);
+  assert.equal(sameMinor('1.5.25','2.5.25'),false);
+  for(const invalid of [undefined,1.5,'1','v1.5.25','1.5.25-beta','1.5.25.0','1.5.25\n']){
+    assert.equal(sameMinor(invalid,'1.5.25'),false);
+    assert.equal(sameMinor(invalid,invalid),false);
+  }
+});
 test('固定灰字只需要匹配版本和指定会话，live 仍要求交互与终态证明',async()=>{
   const {canAttach}=await moduleFor('main');
-  const builds={app:'desktop',cli:'agy',adapter:1};
+  const builds={app:'2.38.0',cli:'1.5.25',adapter:1};
   const config={mode:'fixed',testConversation:'synthetic-only',proof:builds};
   assert.equal(canAttach(config,builds),true);
   assert.equal(canAttach({...config,testConversation:undefined},builds),false);
@@ -240,6 +252,25 @@ test('固定灰字只需要匹配版本和指定会话，live 仍要求交互与
   assert.equal(canAttach(config,{...builds,cli:'other'}),false);
   assert.equal(canAttach({...config,mode:'live'},builds),false);
   assert.equal(canAttach({...config,mode:'live',proof:{...builds,transaction:true,finalState:true}},builds),true);
+});
+test('ACP 兼容补丁升级，外部主通道只检查桌面版本及接入证明',async()=>{
+  const {canAttach}=await moduleFor('main');
+  const proof={app:'2.38.0',cli:'1.5.25',adapter:1,transaction:true,finalState:true};
+  const builds={app:'2.38.1',cli:'1.5.26',adapter:1};
+  const acp={mode:'live',primary:'acp',proof};
+  assert.equal(canAttach(acp,builds),true);
+  assert.equal(canAttach(acp,{...builds,app:'2.39.0'}),false);
+  assert.equal(canAttach(acp,{...builds,cli:'1.6.0'}),false);
+  assert.equal(canAttach(acp,{...builds,cli:undefined}),false);
+  for(const primary of ['openai','gemini']){
+    const external={...acp,primary,proof:{...proof,cli:undefined}};
+    assert.equal(canAttach(external,{...builds,cli:'1.6.0'}),true);
+    assert.equal(canAttach(external,{...builds,cli:undefined}),true);
+    assert.equal(canAttach(external,{...builds,app:'2.39.0'}),false);
+    assert.equal(canAttach(external,{...builds,adapter:2}),false);
+    for(const field of ['transaction','finalState'])
+      assert.equal(canAttach({...external,proof:{...external.proof,[field]:false}},builds),false);
+  }
 });
 test('T11 ACP 身份与零工具证明，拒绝外来能力请求',async()=>{
   const {rpc,acpOptions}=await moduleFor('providers');
@@ -1703,7 +1734,10 @@ test('安装、保留自定义配置、升级停用、显式刷新和两次回�
   // 模拟 CLI 协议及版本，安装仍走完整的 shell 入口。
   function fakeCli(){
     const fs=require('node:fs'),args=process.argv.slice(2),home=process.env.HOME;
-    if(args[0]==='--version'){console.log('1.5.25');return}
+    if(args[0]==='--version'){
+      if(!process.env.TEST_CLI){process.exitCode=1;return}
+      console.log(process.env.TEST_CLI);return;
+    }
     if(args[0]==='plugin'){fs.appendFileSync(home+'/actions',args.join(' ')+'\n');return}
     if(args[0]!=='acp')throw Error('unexpected agy command');
     fs.appendFileSync(home+'/actions','acp\n');
@@ -1725,8 +1759,9 @@ test('安装、保留自定义配置、升级停用、显式刷新和两次回�
     const original=cp.spawnSync;
     cp.spawnSync=(file,...args)=>file==='/usr/libexec/PlistBuddy'?{status:0,stdout:process.env.TEST_APP}:original(file,...args);
     syncBuiltinESMExports();`);
-  const env={...process.env,HOME:home,PATH:bin+':/usr/bin:/bin',TEST_APP:'2.38.0',NODE_OPTIONS:'--import='+pathToFileURL(preloader).href};
-  const install=(args=[],version=env.TEST_APP)=>spawnSync('/bin/bash',['./install.sh',...args],{env:{...env,TEST_APP:version},encoding:'utf8'});
+  const env={...process.env,HOME:home,PATH:bin+':/usr/bin:/bin',TEST_APP:'2.38.0',TEST_CLI:'1.5.25',NODE_OPTIONS:'--import='+pathToFileURL(preloader).href};
+  const install=(args=[],app=env.TEST_APP,cli=env.TEST_CLI)=>spawnSync('/bin/bash',['./install.sh',...args],
+    {env:{...env,TEST_APP:app,TEST_CLI:cli},encoding:'utf8'});
   const link=join(home,'.gemini/config/plugins/antigravity-next-prompt'),root=join(home,'Library/Caches/antigravity-next-prompt');
   const settings=join(root,'settings.json'),validation=join(root,'acp-validation.json');
   let result=install();assert.equal(result.status,0,result.stderr);
@@ -1734,15 +1769,41 @@ test('安装、保留自定义配置、升级停用、显式刷新和两次回�
   for(const file of [settings,validation])assert.equal(fs.statSync(file).mode&0o777,0o600);
   const cfg=JSON.parse(fs.readFileSync(settings));
   assert.deepEqual([cfg.mode,cfg.primary,cfg.acpModel,cfg.fallbackMode],['live','acp',model,'manual']);
+  const before=fs.statSync(validation).ino;
+  result=install([],'2.38.1','1.5.26');assert.equal(result.status,0,result.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(settings)).proof,{...cfg.proof,app:'2.38.1',cli:'1.5.26'});
+  assert.equal(fs.statSync(validation).ino,before);
   cfg.primary='gemini';cfg.custom={keep:true};const custom=JSON.stringify(cfg,null,4);
   fs.writeFileSync(settings,custom);
-  const before=fs.statSync(validation).ino;
   result=install();assert.equal(result.status,0,result.stderr);assert.equal(fs.readFileSync(settings,'utf8'),custom);
   assert.equal(fs.statSync(validation).ino,before);
   assert.equal(install(['--refresh'],'9.9.9').status,1);
   cfg.proof.app='older';fs.writeFileSync(settings,JSON.stringify(cfg));
   assert.equal(install().status,1);result=install(['--refresh']);assert.equal(result.status,0,result.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(settings)),{...cfg,proof:{...cfg.proof,app:'2.38.0'}});
+  const external={...cfg,primary:'openai',openai:{base:'https://example.test/v1',model:'gpt-6-luna',reasoningEffort:'low'},
+    gemini:{model:'gemini-test'},acpModel:'custom-acp',fallbackMode:'auto',fallbackProvider:'gemini',
+    proof:{...cfg.proof,app:'2.38.0',openai:true,gemini:true}};
+  fs.writeFileSync(settings,JSON.stringify(external));
+  const prior={...JSON.parse(fs.readFileSync(validation)),accountVerified:false};
+  fs.writeFileSync(validation,JSON.stringify(prior));
+  result=install(['--refresh'],'2.38.1','1.5.26');assert.equal(result.status,0,result.stderr);
+  const refreshed={...external,proof:{...external.proof,app:'2.38.1',cli:'1.5.26'}};
+  assert.deepEqual(JSON.parse(fs.readFileSync(settings)),refreshed);
+  assert.deepEqual(JSON.parse(fs.readFileSync(validation)),prior);
+  assert.equal(install(['--refresh'],'2.39.0','1.5.26').status,1);
+  assert.equal(install(['--refresh'],'2.38.1','1.6.0').status,1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(settings)),refreshed);
+  const noCliVersion=spawnSync(process.execPath,['--input-type=module','-e',`
+    import assert from 'node:assert/strict';
+    import {settings} from './sidecars/predictor/config.mjs';
+    import {buildIdentity,canAttach} from './sidecars/predictor/main.mjs';
+    assert.throws(()=>buildIdentity());
+    const builds=buildIdentity({requireCli:false});
+    assert.equal(builds.cli,undefined);
+    assert.equal(canAttach(settings(),builds),true);
+  `],{env:{...env,TEST_CLI:''},encoding:'utf8'});
+  assert.equal(noCliVersion.status,0,noCliVersion.stderr);
   const findAgy=spawnSync(process.execPath,['--input-type=module','-e',
     "import {agyExecutable} from './sidecars/predictor/config.mjs'; console.log(agyExecutable())"],
     {env:{...env,PATH:'/usr/bin:/bin'},encoding:'utf8'});

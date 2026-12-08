@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {homedir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {root,agyExecutable,isolationBinding,privateDir,publish,readPrivate} from '../sidecars/predictor/config.mjs';
+import {root,agyExecutable,isolationBinding,privateDir,publish,readPrivate,sameMinor} from '../sidecars/predictor/config.mjs';
 import {agentSpec,buildIdentity,isolationValid,prepareRunner} from '../sidecars/predictor/main.mjs';
 import {acpOptions,openACP,allowedTools} from '../sidecars/predictor/providers.mjs';
 
@@ -12,9 +12,9 @@ const name='antigravity-next-prompt';
 const source=realpathSync(fileURLToPath(new URL('..',import.meta.url)));
 const link=join(homedir(),'.gemini/config/plugins',name);
 
-// 该组合已在桌面验证灰字、终态、侧栏及隔离策略。新版须独立验证。
+// 兼容已验证组合的补丁版本。跨次版本须独立验证。
 const supported={app:'2.38.0',cli:'1.5.25',adapter:1};
-const matches=(record,versions)=>Object.keys(supported).every(k=>record?.[k]===versions[k]);
+const matches=(record,versions)=>sameMinor(record?.app,versions.app)&&sameMinor(record?.cli,versions.cli)&&record?.adapter===versions.adapter;
 function optional(name){
   try{
     const data=readPrivate(name);
@@ -55,8 +55,8 @@ async function install(){
   privateDir();
   const config=optional('settings.json'),prior=optional('acp-validation.json');
   const refresh=process.argv[2]==='--refresh';
-  const changed=config&&!matches(config.proof,builds);
-  if((changed||(prior&&!matches(prior,builds)))&&!refresh)
+  const changed=config&&Object.keys(builds).some(k=>config.proof?.[k]!==builds[k]);
+  if(((config&&!matches(config.proof,builds))||(prior&&!matches(prior,builds)))&&!refresh)
     throw Error('Validation versions changed. Run ./install.sh --refresh.');
   const proof={transaction:true,finalState:true,isolated:true,zeroTools:true,cleanSidebar:true,
     openai:false,gemini:false,...config?.proof,...builds};
@@ -65,7 +65,8 @@ async function install(){
   privateDir(join(runner,'gemini/app'));
   const binding=isolationBinding(runner,true);
   const guards={isolated:true,zeroTools:true,cleanSidebar:true};
-  if(!prior||!isolationValid(prior,builds,guards)){
+  const externalRefresh=refresh&&['openai','gemini'].includes(config?.primary);
+  if(!externalRefresh&&(!prior||!isolationValid(prior,builds,guards))){
     if(prior&&!refresh)throw Error('ACP validation changed. Inspect the runner, then run ./install.sh --refresh.');
     console.log('Checking the signed-in CLI with one synthetic request…');
     const signal=AbortSignal.timeout(45000);

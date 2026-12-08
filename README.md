@@ -6,7 +6,7 @@ A macOS plugin that suggests your next message in the Antigravity Desktop compos
 
 ## Install in three steps
 
-1. Install Antigravity Desktop in `/Applications`, sign in to the official `agy` CLI, and have Node.js 22+ and Python 3 (`/usr/bin/python3`, supplied by the Xcode Command Line Tools) available. The tested combination is **Desktop 2.38.0 + agy 1.5.25**. The launcher finds Node on PATH or in either Homebrew prefix. It finds agy in `~/.local/bin`, on PATH or in Homebrew.
+1. Install Antigravity Desktop in `/Applications`, sign in to the official `agy` CLI, and have Node.js 22+ and Python 3 (`/usr/bin/python3`, supplied by the Xcode Command Line Tools) available. The installer supports **Desktop 2.38.x + agy 1.5.x**. The launcher finds Node on PATH or in either Homebrew prefix. It finds agy in `~/.local/bin`, on PATH or in Homebrew.
 2. Download and extract the repository, or run `git clone https://github.com/mafirs/antigravity-next-prompt.git`. Keep the `antigravity-next-prompt` directory where you want it to stay and run `./install.sh` from it. The installer checks the versions, validates access with a synthetic model request, creates private settings, links the checkout into Antigravity’s plugins directory and enables it with agy. On repeat runs it preserves your settings and reuses valid checks.
 3. **Quit Desktop normally with ⌘Q**, double-click **Start Antigravity.command**, and allow the **predictor sidecar** when Antigravity asks. Use this launcher whenever you want suggestions. Send a message, wait for the reply to finish and focus the empty composer.
 
@@ -70,7 +70,7 @@ The selected API receives the conversation text used for prediction and may char
 
 ## Updates, diagnostics and rollback
 
-A Desktop or CLI version mismatch stops page attachment. After installing a plugin release that validates the new combination, run `./install.sh --refresh`, then quit and reopen via the launcher. Refresh checks the private runner and preserves custom settings. An unvalidated version stays disabled.
+A Desktop upgrade outside 2.38.x stops page attachment. ACP also requires agy 1.5.x. OpenAI and Gemini predictions can continue if the agy version changes or is unavailable. After installing a plugin release that supports a new version combination, run `./install.sh --refresh`, then quit and reopen via the launcher. Refresh checks the private runner, updates the recorded versions, and preserves custom settings.
 
 For missing suggestions, check `last-status.json` next to the settings. It retains up to 20 events with stage names, timing and short conversation hashes. For ACP, look for `hook_received → paired → acp_ok → offered → shown`. A `pair_skip` event records a reason such as `user_mismatch` or `background_expired`.
 

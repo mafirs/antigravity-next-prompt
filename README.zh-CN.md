@@ -6,7 +6,7 @@
 
 ## 三步安装
 
-1. 将 Antigravity Desktop 安装到 `/Applications`，登录官方 `agy` CLI，并准备 Node.js 22+ 和 Python 3（Xcode Command Line Tools 提供的 `/usr/bin/python3`）。已验证的组合是 **Desktop 2.38.0 + agy 1.5.25**。脚本从 PATH 或两种 Homebrew 安装目录查找 Node，从 `~/.local/bin`、PATH 或 Homebrew 查找 agy。
+1. 将 Antigravity Desktop 安装到 `/Applications`，登录官方 `agy` CLI，并准备 Node.js 22+ 和 Python 3（Xcode Command Line Tools 提供的 `/usr/bin/python3`）。安装支持 **Desktop 2.38.x + agy 1.5.x**。脚本从 PATH 或两种 Homebrew 安装目录查找 Node，从 `~/.local/bin`、PATH 或 Homebrew 查找 agy。
 2. 下载并解压仓库，或执行 `git clone https://github.com/mafirs/antigravity-next-prompt.git`。把 `antigravity-next-prompt` 目录放到打算长期保留的位置，进入后执行 `./install.sh`。脚本检查版本，用一条合成请求验证登录与模型权限，生成私有配置，把当前目录软链到插件目录，再调用 agy 启用插件。重复运行会保留已有配置，并复用仍然有效的验证结果。
 3. **按 ⌘Q 正常退出桌面**，双击 **Start Antigravity.command** 重开，遇到提示时允许启用 **predictor sidecar**。以后要使用灰字时也从这个启动器打开。发一条消息，等回复完成，把焦点放回空输入框就能看到建议。
 
@@ -70,7 +70,7 @@
 
 ## 升级、诊断与回滚
 
-Desktop 或 CLI 版本与验证记录不一致时，插件会停止接入页面。换到已验证新版本组合的插件发行版后，执行 `./install.sh --refresh`，再正常退出并用启动器重开。刷新会检查私有预测目录，保留自定义配置。尚未验证的版本保持停用。
+Desktop 跨出 2.38.x 后，插件会停止接入页面。ACP 还要求 agy 为 1.5.x。OpenAI 或 Gemini 为主通道时，agy 版本变动或读不到版本都不影响接入。换到支持新版本组合的插件发行版后，执行 `./install.sh --refresh`，再正常退出并用启动器重开。刷新会检查私有预测目录、更新实际版本记录，并保留自定义配置。
 
 没有出现灰字时，可以看设置文件旁的 `last-status.json`。它最多保留 20 条事件，包含阶段、时间和会话短哈希。ACP 路径可见 `hook_received → paired → acp_ok → offered → shown`。`pair_skip` 会记录原因，例如正文不匹配（`user_mismatch`）或后台事件过期（`background_expired`）。
 

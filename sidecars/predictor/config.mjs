@@ -8,6 +8,12 @@ export const root=join(homedir(),'Library/Caches/antigravity-next-prompt');
 export const app='/Applications/Antigravity.app/Contents/MacOS/Antigravity';
 export const keyNames=['NEXT_PROMPT_OPENAI_KEY','NEXT_PROMPT_GEMINI_KEY'];
 export const openaiReasoningEfforts=['none','low','medium','high','xhigh'];
+export function sameMinor(a,b){
+  const version=/^(\d+\.\d+)(?:\.\d+)?$/;
+  if(typeof a!=='string'||typeof b!=='string')return false;
+  const minor=version.exec(a)?.[1];
+  return minor!==undefined&&minor===version.exec(b)?.[1];
+}
 export function readKeychainKey(account,{platform=process.platform,run=spawnSync}={}){
   if(platform!=='darwin'||!keyNames.includes(account))return null;
   try{

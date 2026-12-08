@@ -2,7 +2,7 @@ import {createServer,createConnection} from 'node:net';
 import {chmodSync,lstatSync,unlinkSync,writeFileSync,readFileSync,readdirSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {agyExecutable,privateDir,root,prepareGeneration,recordStatus,errorNotifier,isolationBinding,readPrivate,publish,settings,command,startStamp,keyNames,readKeychainKey} from './config.mjs';
+import {agyExecutable,privateDir,root,prepareGeneration,recordStatus,errorNotifier,isolationBinding,readPrivate,publish,settings,command,startStamp,keyNames,readKeychainKey,sameMinor} from './config.mjs';
 import {targets,attach,verify} from './desktop.mjs';
 import {characters,pairing,stopInbox,history,turnSkip,userDigest} from './turns.mjs';
 import {allowFallback,rest,acpOptions,openACP,allowedTools} from './providers.mjs';
@@ -83,18 +83,18 @@ export function prepareRunner(runner=join(root,'runner')){
   if(!lstatSync(spec).isFile()||readFileSync(spec,'utf8')!==agentSpec)throw Error('isolation');
   return runner;
 }
-export function buildIdentity(){
-  return {
-    app:command('/usr/libexec/PlistBuddy',['-c','Print CFBundleShortVersionString','/Applications/Antigravity.app/Contents/Info.plist']),
-    cli:command(agyExecutable(),['--version']),adapter:1
-  };
+export function buildIdentity({requireCli=true}={}){
+  const app=command('/usr/libexec/PlistBuddy',['-c','Print CFBundleShortVersionString','/Applications/Antigravity.app/Contents/Info.plist']);
+  let cli;
+  try{cli=command(agyExecutable(),['--version'])}catch(e){if(requireCli)throw e}
+  return {app,cli,adapter:1};
 }
 export {allowedTools};
 export function isolationValid(evidence,builds,proof){
   if(!proof?.isolated||!proof.zeroTools||!proof.cleanSidebar)return false;
   return allowedTools(evidence?.effectiveTools)&&
-    evidence.accountVerified===true&&evidence.policy===agentSpec&&evidence.app===builds.app&&
-    evidence.cli===builds.cli&&evidence.adapter===builds.adapter&&evidence.binding===isolationBinding();
+    evidence.accountVerified===true&&evidence.policy===agentSpec&&sameMinor(evidence.app,builds.app)&&
+    sameMinor(evidence.cli,builds.cli)&&evidence.adapter===builds.adapter&&evidence.binding===isolationBinding();
 }
 export function effectiveConfig(config,instance){
   return instance.eligible?config:{...config,fallbackMode:'manual',fallbackProvider:null};
@@ -125,7 +125,8 @@ export async function predictLive(provider,{eligible,proof,acp,api,signal,cancel
 }
 export function canAttach(config,builds){
   const proof=config?.proof;
-  if(!proof||proof.app!==builds.app||proof.cli!==builds.cli||proof.adapter!==builds.adapter)return false;
+  if(!proof||!sameMinor(proof.app,builds.app)||proof.adapter!==builds.adapter)return false;
+  if(!['openai','gemini'].includes(config.primary)&&!sameMinor(proof.cli,builds.cli))return false;
   if(config.mode==='fixed')return typeof config.testConversation==='string'&&config.testConversation.trim()!=='';
   return config.mode==='live'&&!!proof.transaction&&!!proof.finalState;
 }
@@ -195,7 +196,7 @@ export async function pollPage(doc,cache,onPaired,{catchUps,ready=()=>true,now=D
 }
 export async function run(){
   process.umask(0o077);privateDir();
-  const builds=buildIdentity(), docs=new Map(),pool=new Map(),keys=new Map(),tasks=new Map(),catchUps=new Map();
+  const builds=buildIdentity({requireCli:false}), docs=new Map(),pool=new Map(),keys=new Map(),tasks=new Map(),catchUps=new Map();
   const keychainMisses=new Set();
   const notifier=errorNotifier();
   let active=true,instance,config,configKey,ls,eligible=false,lastDiscovery=0;
