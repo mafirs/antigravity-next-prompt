@@ -1,0 +1,5 @@
+{
+  "antigravity-next-prompt-stop": {
+    "Stop": [{"type":"command","command":"/bin/bash ./scripts/node.sh ./hooks/stop.mjs","timeout":1}]
+  }
+}

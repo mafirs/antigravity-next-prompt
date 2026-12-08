@@ -1,0 +1,6 @@
+{
+  "command": "/bin/bash",
+  "args": ["../../scripts/node.sh", "main.mjs"],
+  "restart_policy": "on-failure",
+  "has_web_ui": false
+}
