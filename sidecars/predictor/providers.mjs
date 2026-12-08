@@ -53,7 +53,7 @@ export async function rest({provider,base,model,key,pairs,firstUser,signal,fetch
   const url=new URL(base);
   if(url.username||url.password||url.search||url.hash||!(url.protocol==='https:'||
      (url.protocol==='http:'&&['localhost','127.0.0.1','[::1]'].includes(url.hostname))))throw Error('config');
-  if(!Array.isArray(pairs)||pairs.length>3||(firstUser!=null&&typeof firstUser!=='string'))throw Error('context');
+  if(!Array.isArray(pairs)||pairs.length>6||(firstUser!=null&&typeof firstUser!=='string'))throw Error('context');
   if(pairs.some(p=>typeof p.user!=='string'||typeof p.assistant!=='string'))throw Error('context');
   const headers={'Content-Type':'application/json'};
   let body;

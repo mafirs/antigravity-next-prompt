@@ -25,7 +25,7 @@ A macOS plugin that suggests your next message in the Antigravity Desktop compos
 
 Suggestions follow the language, tone and length of your recent messages. Short requests get a short sentence. Paragraph-style messages can get two to four sentences. The draft text is a single line with no newline characters, up to 200 characters in Chinese or 45 words in English. Longer text may be clipped in the preview.
 
-By default, the official CLI runs `gemini-4-hydrogen-low` in an isolated ACP session. A new session takes up to three recent turns, and a reused ACP session sends only new turns. The plain-text context budget is 3,000 characters, including instructions and JSON formatting. REST requests count the serialized JSON body against the same budget. Long messages can be shortened to their opening and ending, and images stay out of the prediction.
+By default, the official CLI runs `gemini-4-hydrogen-low` in an isolated ACP session. A new session takes up to six recent turns, and a reused ACP session sends only new turns. The plain-text context budget is 10,000 characters, including instructions and JSON formatting. REST requests count the serialized JSON body against the same budget. Long messages can be shortened to their opening and ending, and images stay out of the prediction.
 
 The predictor sends the selected conversation text through the signed-in CLI and keeps its own workspace and conversation storage. Predictions add no messages to your main chat and no conversations to the Desktop sidebar. When switching between two of your own Pro accounts, quit and reopen via the launcher after switching. Each launch clears the predictor’s cached login so the CLI can use the current sign-in.
 

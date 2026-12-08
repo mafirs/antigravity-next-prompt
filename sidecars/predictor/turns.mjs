@@ -136,7 +136,7 @@ export const instruction = `预测用户看完最后一条助手回复后，最�
 后续纠正优先于早先要求，已完成事项不再重复建议。优先围绕最近一轮选定依据最强的具体动作和对象，平时避免空洞的“好”“行”“继续”。
 只有在话题彻底收尾、用户明确叫停、多个方案完全看不出偏好、用户正在纠错需自行决定，或涉及不可逆/敏感授权时，输出 NONE。
 只输出一条可直接发送的用户消息（单行不换行），或 NONE。不要替助手答话，不道谢评价，不写标签、列表、引号或解释。`;
-export const promptBudget = 3000;
+export const promptBudget = 10000;
 export const characters = text => Array.from(text).length;
 
 export function turnSkip(user) {
@@ -201,7 +201,7 @@ export function history() {
       const fresh = reset ? pairs : pairs.slice(synced.length-preceding);
       const relevant = fresh.filter(p=>!turnSkip(p.user));
       const goal = reset && firstUser && !turnSkip(firstUser) ? firstUser : relevant[0]?.user;
-      const prompt = pack(relevant.slice(-3),measure,goal);
+      const prompt = pack(relevant.slice(-6),measure,goal);
       const version = ++revision;
       return {reset,prompt,commit() {
         if (version === revision && prompt) { route = target; synced = keys }

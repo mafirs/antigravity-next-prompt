@@ -637,15 +637,17 @@ test('T1/T4/T5/T6 已安装页面处理器在单轮接受、同文重发和第�
     const original=turn('相同问题','相同答复'),resent=turn('相同问题','相同答复');
     let doc=attach();
     try{
-      turns=[turn('第一次的目标','已知'),turn('下一轮','已答'),turn('再下一轮','已答'),original];
+      const earlier=['下一轮','再下一轮','第四轮','第五轮','第六轮'];
+      turns=[turn('第一次的目标','已知'),...earlier.map(user=>turn(user,'已答')),original];
       view.dataset.cascadeId='A';running=false;ed.textContent='';focused=true;
       const first=doc.page.poll();
       assert.equal(first.firstUser,'第一次的目标');
-      assert.equal(first.pairs.length,3);
+      assert.equal(first.pairs.length,6);
+      assert.deepEqual(Array.from(first.pairs,p=>p.user),[...earlier,'相同问题']);
       rememberSuggestion(cache,first,sentence);
       await poll();
       assert.equal(shownSince(start),1);
-      turns[3]=resent;running=true;await poll();
+      turns[6]=resent;running=true;await poll();
       const stop={id:'A',user:userDigest('相同问题'),time:++now};
       doc.pair.stop(stop);running=false;await poll();
       assert.equal(requests.length,1);
@@ -654,7 +656,7 @@ test('T1/T4/T5/T6 已安装页面处理器在单轮接受、同文重发和第�
       assert.equal(shownSince(start),1);
       assert.equal(overlay.isConnected,false);
 
-      turns[3]=original;await poll();
+      turns[6]=original;await poll();
       assert.equal(shownSince(start),2);
       keys.keydown({target:ed,key:'Escape'});
       doc.page.close();
@@ -864,26 +866,26 @@ test('T1/T4/T5/T6 已安装页面处理器在单轮接受、同文重发和第�
     }finally{page.close()}
   });
 });
-test('第四轮起以完整已证实前缀检查最近三对，早期编辑和虚拟卸载均重建',async()=>{
+test('第七轮起以完整已证实前缀检查最近六对，早期编辑和虚拟卸载均重建',async()=>{
   const {history}=await moduleFor('turns'),h=history(),pairs=[];
-  for(let i=0;i<6;i++){
+  for(let i=0;i<9;i++){
     pairs.push({key:'turn'+i,user:'U'+i,assistant:'A'+i});
-    const req=h.prepare('A',pairs.slice(-3),pairs.map(p=>p.key));
+    const req=h.prepare('A',pairs.slice(-6),pairs.map(p=>p.key));
     assert.equal(req.reset,i===0);
     assert.deepEqual(promptData(req.prompt),[{user:'U'+i,assistant:'A'+i}]);req.commit();
   }
   const keys=pairs.map(p=>p.key); keys[0]='edited';
-  assert.equal(h.prepare('A',pairs.slice(-3),keys).reset,true);
-  assert.equal(h.prepare('A',pairs.slice(-3),keys.slice(1)).reset,true);
+  assert.equal(h.prepare('A',pairs.slice(-6),keys).reset,true);
+  assert.equal(h.prepare('A',pairs.slice(-6),keys.slice(1)).reset,true);
 });
 
-test('预算内两到三轮原样保留，最早目标只在缺失时补入',async()=>{
+test('预算内最近六轮原样保留，最早目标只在缺失时补入',async()=>{
   const {characters,history,instruction,promptBudget}=await moduleFor('turns');
-  const pairs=[1,2,3].map(i=>({user:'原话'+i,assistant:('答复'+i+' "引号" 😀\n').repeat(54)}));
+  const pairs=[1,2,3,4,5,6].map(i=>({user:'原话'+i,assistant:('答复'+i+' "引号" 😀\n').repeat(54)}));
   const original='最早的目标是保留灰度验证。'+'🧪'.repeat(180);
   const excerpt=Array.from(original).slice(0,160).join('');
-  assert.equal(promptBudget,3000);
-  for(const count of [2,3]){
+  assert.equal(promptBudget,10000);
+  for(const count of [2,3,6]){
     const turns=pairs.slice(0,count);
     const prompt=history().prepare('A',turns,undefined,characters,original).prompt;
     assert.ok(characters(prompt)<=promptBudget);
@@ -893,19 +895,24 @@ test('预算内两到三轮原样保留，最早目标只在缺失时补入',asy
   const {prompt}=history().prepare('A',pairs,undefined,characters,pairs[0].user);
   assert.doesNotMatch(prompt,/最早可见的用户目标/);
   assert.deepEqual(promptData(prompt),pairs);
-  const older={...pairs[0],assistant:'老回复'.repeat(1000)};
+  const seven=[...pairs,{user:'原话7',assistant:'答复7'}];
+  const latest=history().prepare('A',seven,undefined,characters,pairs[0].user).prompt;
+  assert.ok(characters(latest)<=promptBudget);
+  assert.ok(latest.startsWith(instruction+'\n最早可见的用户目标：'+JSON.stringify(pairs[0].user)+'\n'));
+  assert.deepEqual(promptData(latest),seven.slice(1));
+  const older={...pairs[0],assistant:'老回复'.repeat(3500)};
   const trimmed=history().prepare('A',[older,...pairs.slice(1)]).prompt;
   assert.ok(trimmed.includes(older.user));
   assert.deepEqual(promptData(trimmed),pairs.slice(1));
 });
 
-test('4,001 字和万字表格只截最新轮中间，保留首段结论和末尾选项',async()=>{
+test('4,001 字表格完整保留，超万字时截掉最新轮中间并保留首尾',async()=>{
   const {characters,history,promptBudget}=await moduleFor('turns');
   const opening='结论：预发布检查已通过。\n';
   const ending='\n下一步选 A 灰度，或 B 上生产？';
   const user='帮我核对发布检查，优先灰度。😀';
   const older={user:'发布前保留审计日志。',assistant:'老回复'.repeat(1000)};
-  for(const length of [4001,10001]){
+  for(const length of [4001,10001,12001]){
     const row=Array.from('| "Check" | Passed 🧪 |\n');
     const middle=Array.from({length:length-characters(opening+ending)},(_,i)=>row[i%row.length]).join('');
     const assistant=opening+middle+ending;
@@ -914,6 +921,10 @@ test('4,001 字和万字表格只截最新轮中间，保留首段结论和末�
     assert.ok(characters(prompt)<=promptBudget);
     assert.ok(prompt.includes(older.user));
     const data=promptData(prompt);
+    if(length===4001){
+      assert.deepEqual(data,[older,{user,assistant}]);
+      continue;
+    }
     assert.equal(data.length,1);
     assert.equal(data[0].user,user);
     assert.ok(data[0].assistant.startsWith(opening));
@@ -925,7 +936,7 @@ test('4,001 字和万字表格只截最新轮中间，保留首段结论和末�
 test('用户和助手都超长时保留双方首尾，Unicode 按字符计入预算',async()=>{
   const {characters,history,promptBudget}=await moduleFor('turns');
   const opening='结论：已找到原因。', ending='建议先验证灰度。';
-  const user='帮我核对发布。'+'😀'.repeat(3200)+'最后保留自动验证。';
+  const user='帮我核对发布。'+'😀'.repeat(12000)+'最后保留自动验证。';
   const {prompt}=history().prepare('A',[{user,assistant:opening+'\u0001'.repeat(5000)+ending}]);
   assert.ok(characters(prompt)<=promptBudget);
   const [turn]=promptData(prompt);
@@ -1015,7 +1026,7 @@ test('ACP 正常沉默后复用同一会话和增量，取消与协议失败销�
       send({id,result:{stopReason:text==='bad_end'?'max_tokens':'end_turn'}});
     });
   }
-  const first={key:'first',user:'对比两个方案',assistant:'结论：A 更快。'+'😀"\n'.repeat(3500)+'下一步选 A 回归或 B 实测。'};
+  const first={key:'first',user:'对比两个方案',assistant:'结论：A 更快。'+'😀"\n'.repeat(4100)+'下一步选 A 回归或 B 实测。'};
   const second={key:'second',user:'A',assistant:'回归已启动。'};
   for(const [output,expected] of [['NONE','none'],['谢谢','filtered'],['   ','filtered'],['tool','protocol'],
     ['bad_end','protocol'],['bad_frame','protocol'],['no_frame','protocol'],['','protocol'],['overflow','protocol'],['cancel','cancelled']]){
@@ -1040,6 +1051,8 @@ test('ACP 正常沉默后复用同一会话和增量，取消与协议失败销�
         assert.equal(opened,1);
         assert.equal(captured.length,2);
         assert.ok(captured.every(prompt=>characters(prompt)<=promptBudget));
+        assert.ok(promptData(captured[0])[0].assistant.startsWith('结论：A 更快。'));
+        assert.ok(promptData(captured[0])[0].assistant.includes('\n[中间较长内容省略]\n'));
         assert.ok(promptData(captured[0])[0].assistant.endsWith('下一步选 A 回归或 B 实测。'));
         assert.deepEqual(promptData(captured[1]),[{user:second.user,assistant:second.assistant}]);
       }else{
@@ -1055,7 +1068,7 @@ test('ACP 正常沉默后复用同一会话和增量，取消与协议失败销�
 test('REST 两条模型通道使用同一格式与预算，区分有效建议、正常沉默和质量过滤',async()=>{
   const {rest}=await moduleFor('providers');
   const {characters,instruction,promptBudget}=await moduleFor('turns');
-  const pair={user:'/compact 按原计划验证😀',assistant:'结论：可以验证。'+'"😀\n'.repeat(3500)+'选 A 或 B？'};
+  const pair={user:'/compact 按原计划验证😀',assistant:'结论：可以验证。'+'"😀\n'.repeat(4100)+'选 A 或 B？'};
   for(const provider of ['openai','gemini']){
     for(const [raw,expected] of [['修',{kind:'suggestion',text:'修'}],['NONE',{kind:'none'}],['看起来不错',{kind:'filtered'}]]){
       const result=await rest({provider,base:'https://example.test',model:'fake',key:'test',pairs:[pair],fetcher:async(_,options)=>{
@@ -1069,12 +1082,33 @@ test('REST 两条模型通道使用同一格式与预算，区分有效建议、
         assert.equal(data.length,1);
         assert.equal(data[0].user,pair.user);
         assert.ok(data[0].assistant.startsWith('结论：可以验证。'));
+        assert.ok(data[0].assistant.includes('\n[中间较长内容省略]\n'));
         assert.ok(data[0].assistant.endsWith('选 A 或 B？'));
         return Response.json(provider==='openai'?{choices:[{finish_reason:'stop',message:{content:raw}}]}:
           {candidates:[{finishReason:'STOP',content:{parts:[{text:raw}]}}]});
       }});
       assert.deepEqual(result,expected);
     }
+  }
+});
+
+test('REST 接受六轮并在发送前拒绝七轮',async()=>{
+  const {rest}=await moduleFor('providers');
+  const {characters,promptBudget}=await moduleFor('turns');
+  const pairs=[1,2,3,4,5,6].map(i=>({user:'原话'+i,assistant:'答复'+i}));
+  for(const provider of ['openai','gemini']){
+    const request={provider,base:'https://example.test',model:'fake',key:'test'};
+    const result=await rest({...request,pairs,fetcher:async(_,options)=>{
+      assert.ok(characters(options.body)<=promptBudget);
+      const body=JSON.parse(options.body);
+      const prompt=body.messages?.[1].content??body.contents[0].parts[0].text;
+      assert.deepEqual(promptData(prompt),pairs);
+      return Response.json(provider==='openai'?{choices:[{finish_reason:'stop',message:{content:'NONE'}}]}:
+        {candidates:[{finishReason:'STOP',content:{parts:[{text:'NONE'}]}}]});
+    }});
+    assert.deepEqual(result,{kind:'none'});
+    await assert.rejects(rest({...request,pairs:[...pairs,{user:'原话7',assistant:'答复7'}],
+      fetcher:async()=>assert.fail('七轮对话不能发出请求')}),{message:'context'});
   }
 });
 
